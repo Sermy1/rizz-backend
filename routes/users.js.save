@@ -1,0 +1,305 @@
+const express = require('express');
+const User = require('../models/User');
+const Match = require('../models/Match');
+const auth = require('../middleware/auth');
+
+const router = express.Router();
+
+// Get users for discovery (potential matches)
+router.get('/discover', auth, async (req, res) => {
+  try {
+    const currentUser = await User.findById(req.userId);
+    
+    if (!currentUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found'
+      });
+    }
+
+    // Get users that current user hasn't interacted with
+    const potentialMatches = await User.find({
+      _id: { $ne: currentUser._id },
+      gender: currentUser.gender === 'male' ? 'female' : 'male',
+      'profile.age': { $gte: 18, $lte: 99 }
+    })
+    .select('profile.name profile.age profile.bio profile.hobbies profile.photos gender isOnline lastSeen')
+    .limit(20)
+    .lean();
+
+    // Add mock distance for now (will implement real location later)
+    const usersWithDistance = potentialMatches.map(user => ({
+      id: user._id,
+      name: user.profile.name,
+      age: user.profile.age,
+      bio: user.profile.bio || 'Looking to connect! 🌟',
+      photos: user.profile.photos || ['/default-profile.jpg'],
+      hobbies: user.profile.hobbies || ['Travel', 'Music', 'Food'],
+      gender: user.gender,
+      distance: Math.floor(Math.random() * 50) + 1,
+      isOnline: user.isOnline,
+      lastSeen: user.lastSeen
+    }));
+
+    res.json({
+      success: true,
+      users: usersWithDistance,
+      count: usersWithDistance.length
+    });
+
+  } catch (error) {
+    console.error('Discovery error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error fetching potential matches'
+    });
+  }
+});
+
+// Swipe action (like/pass)
+router.post('/swipe', auth, async (req, res) => {
+  try {
+    const { targetUserId, action } = req.body;
+    const currentUser = await User.findById(req.userId);
+
+    if (!targetUserId || !action) {
+      return res.status(400).json({
+        success: false,
+        message: 'Target user ID and action are required'
+      });
+    }
+
+    // Check if target user exists
+    const targetUser = await User.findById(targetUserId);
+    if (!targetUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found'
+      });
+    }
+
+    let isMatch = false;
+    let message = '';
+
+    if (action === 'like') {
+      // Add to user's likes
+      if (!currentUser.likes.includes(targetUserId)) {
+        currentUser.likes.push(targetUserId);
+      }
+
+      // Check if it's a match (target user also liked current user)
+      if (targetUser.likes.includes(currentUser._id)) {
+        isMatch = true;
+        message = "It's a match! 🎉";
+        
+        // Add to matches for both users
+        if (!currentUser.matches.includes(targetUserId)) {
+          currentUser.matches.push(targetUserId);
+        }
+        if (!targetUser.matches.includes(currentUser._id)) {
+          targetUser.matches.push(currentUser._id);
+          await targetUser.save();
+        }
+      } else {
+        message = `You liked ${targetUser.profile.name}`;
+      }
+    } else if (action === 'pass') {
+      message = `You passed on ${targetUser.profile.name}`;
+    }
+
+    await currentUser.save();
+
+    res.json({
+      success: true,
+      isMatch,
+      message,
+      remainingSwipes: 'unlimited'
+    });
+
+  } catch (error) {
+    console.error('Swipe error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error processing swipe'
+    });
+  }
+});
+
+// Get user's matches
+router.get('/matches', auth, async (req, res) => {
+  try {
+    const currentUser = await User.findById(req.userId).populate('matches', 'profile.name profile.age profile.photos gender isOnline lastSeen');
+
+    const matches = currentUser.matches.map(user => ({
+      id: user._id,
+      name: user.profile.name,
+      age: user.profile.age,
+      photos: user.profile.photos || ['/default-profile.jpg'],
+      isOnline: user.isOnline,
+      lastSeen: user.lastSeen,
+      matchDate: new Date().toISOString()
+    }));
+
+    res.json({
+      success: true,
+      matches,
+      count: matches.length
+    });
+
+  } catch (error) {
+    console.error('Matches error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error fetching matches'
+    });
+  }
+});
+
+// Get user profile
+router.get('/profile', auth, async (req, res) => {
+  try {
+    const user = await User.findById(req.userId)
+      .select('profile.name profile.age profile.bio profile.photos profile.hobbies gender subscription matches likes');
+
+    res.json({
+      success: true,
+      user: {
+        id: user._id,
+        name: user.profile.name,
+        age: user.profile.age,
+        bio: user.profile.bio,
+        photos: user.profile.photos,
+        hobbies: user.profile.hobbies,
+        gender: user.gender,
+        subscription: user.subscription,
+        stats: {
+          matches: user.matches.length,
+          likes: user.likes.length
+        }
+      }
+    });
+
+  } catch (error) {
+    console.error('Profile error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error fetching profile'
+    });
+  }
+});
+
+// Update user profile
+router.put('/profile', auth, async (req, res) => {
+  try {
+    const { name, age, bio, hobbies } = req.body;
+    
+    const user = await User.findById(req.userId);
+    
+    user.profile = {
+      ...user.profile,
+      name: name || user.profile.name,
+      age: age || user.profile.age,
+      bio: bio || user.profile.bio,
+      hobbies: hobbies || user.profile.hobbies
+    };
+
+    await user.save();
+
+    res.json({
+      success: true,
+      message: 'Profile updated successfully',
+      user: {
+        name: user.profile.name,
+        age: user.profile.age,
+        bio: user.profile.bio,
+        hobbies: user.profile.hobbies
+      }
+    });
+
+  } catch (error) {
+    console.error('Update profile error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error updating profile'
+    });
+  }
+});
+
+const upload = require('../middleware/upload');
+
+// Upload profile photos
+router.post('/upload-photos', auth, upload.array('photos', 7), async (req, res) => {
+  try {
+    const user = await User.findById(req.userId);
+    
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'No files uploaded'
+      });
+    }
+
+    // Check if user would exceed 7 photo limit
+    const currentPhotos = user.profile.photos || [];
+    const newPhotos = req.files.map(file => `/uploads/profiles/${file.filename}`);
+    
+    if (currentPhotos.length + newPhotos.length > 7) {
+      return res.status(400).json({
+        success: false,
+        message: 'Maximum 7 photos allowed per profile'
+      });
+    }
+
+    // Add new photos
+    user.profile.photos = [...currentPhotos, ...newPhotos];
+    await user.save();
+
+    res.json({
+      success: true,
+      message: 'Photos uploaded successfully',
+      photos: user.profile.photos,
+      count: user.profile.photos.length
+    });
+
+  } catch (error) {
+    console.error('Upload error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error uploading photos'
+    });
+  }
+});
+
+// Delete profile photo
+router.delete('/photos/:photoName', auth, async (req, res) => {
+  try {
+    const user = await User.findById(req.userId);
+    const photoName = req.params.photoName;
+    
+    user.profile.photos = user.profile.photos.filter(photo => !photo.includes(photoName));
+    await user.save();
+
+    res.json({
+      success: true,
+      message: 'Photo deleted successfully',
+      photos: user.profile.photos
+    });
+
+  } catch (error) {
+    console.error('Delete photo error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error deleting photo'
+    });
+  }
+});
+// REMOVED THE PROBLEMATIC '*' ROUTE - This was causing the error
+// If you need a catch-all for user routes, use this instead:
+router.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `User API endpoint not found: ${req.method} ${req.originalUrl}`
+  });
+});
+
+module.exports = router;
